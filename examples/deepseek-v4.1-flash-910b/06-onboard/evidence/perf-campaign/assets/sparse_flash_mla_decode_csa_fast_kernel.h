@@ -12,18 +12,10 @@
  * \file sparse_flash_mla_decode_csa_fast_kernel.h
  * \brief Fast decode-only CSA kernel for DeepSeek V4.1 DSA on ascend910b (arch22).
  *
- * 架构（P12；旗标组语义经隔离实验梯确证，见 P12 实录）：
- *  - MIX_AIC_1_2：每个 AIC 配 2 个 AIV，三者构成 mode2 跨核旗标的"组"。
- *    双 AIV 都是真工人（官方同构）：AIV(sub) 负责 head 行 [8sub, 8sub+8) 与
- *    每列块的列 [64sub, 64sub+64)。AIV→AIC 旗标由两个 AIV 各 set 一次
- *    （fire=两者到齐=数据就绪）；AIC→AIV 旗标 AIC set 一次、双 AIV 各 wait。
- *    任何成员提前退出或单边 set 都会死锁/数据错（实证）。
- *  - 静态分派：token t 轮转 numAic 个核对；每 token 固定 640 列
- *    （W=128 窗口 + K=512 topk）= 5 个 BC=128 列块。
- *  - 分块 online softmax（统一公式：rowMax 初值 -FLT_MAX，免 chunk0 分支）。
- *  - AIC 高层 matmul::Matmul：MM1 = Q[16,512]xKV_c^T → wsMm1[16,BC] f32；
- *    MM2 = P[16,BC]xKV_c → wsMm2[16,512] f32。GM workspace 双缓冲中转。
- *  - 无效列：不搬 KV、行清零防 0xNaN、softmax 以 -FLT_MAX 屏蔽。
+ * v5：2×MM1(N=320) + 1×MM2(K=640)，MM 调用 10→3、握手 20→5。
+ * 背景：v4 的单次 MM1(N=640) 在本栈不可靠（wsMm1 跨构建漂移为噪声、构建内确定，
+ * diag7/8/9 实证）；N=128（v2.1）已证稳定。v5 取 N=320 中间档验证 N 上限。
+ * gather/wsKv 复用 v4 已证代码（640 列全物化，双 AIV 列 320/320 分工）。
  */
 
 #ifndef SPARSE_FLASH_MLA_DECODE_CSA_FAST_KERNEL_H
@@ -37,28 +29,32 @@ using namespace AscendC;
 
 namespace SMLADKernel {
 
-constexpr uint32_t SMLAD_FAST_D = 512;                  // headDim
-constexpr uint32_t SMLAD_FAST_H = 16;                   // q heads per token
-constexpr uint32_t SMLAD_FAST_HH = 8;                   // 每 AIV 的 head 行数
-constexpr uint32_t SMLAD_FAST_W = 128;                  // ori window cols（= 块大小，gate 保证）
-constexpr uint32_t SMLAD_FAST_K = 512;                  // cmp topk cols
+constexpr uint32_t SMLAD_FAST_D = 512;
+constexpr uint32_t SMLAD_FAST_H = 16;
+constexpr uint32_t SMLAD_FAST_HH = 8;
+constexpr uint32_t SMLAD_FAST_W = 128;
+constexpr uint32_t SMLAD_FAST_K = 512;
 constexpr uint32_t SMLAD_FAST_COLS = 640;
-constexpr uint32_t SMLAD_FAST_BC = 128;                 // 列块
-constexpr uint32_t SMLAD_FAST_BH = 64;                  // 每 AIV 的列半宽
-constexpr uint32_t SMLAD_FAST_NCHUNK = 5;
-constexpr uint32_t SMLAD_FAST_ROW_E = SMLAD_FAST_H * SMLAD_FAST_BC;    // 2048
-constexpr uint32_t SMLAD_FAST_ROWH_E = SMLAD_FAST_HH * SMLAD_FAST_BC;  // 1024
-constexpr uint32_t SMLAD_FAST_ACC_E = SMLAD_FAST_H * SMLAD_FAST_D;     // 8192
-constexpr uint32_t SMLAD_FAST_ACCH_E = SMLAD_FAST_HH * SMLAD_FAST_D;   // 4096
-constexpr uint32_t SMLAD_FAST_KV_E = SMLAD_FAST_BC * SMLAD_FAST_D;     // 65536
-constexpr uint32_t SMLAD_FAST_KVH_E = SMLAD_FAST_BH * SMLAD_FAST_D;    // 32768
-constexpr float SMLAD_FAST_NEG_MAX = -3.402823466e+38F;               // -FLT_MAX
+constexpr uint32_t SMLAD_FAST_COLSH = 320;              // 每 AIV 列数
+constexpr uint32_t SMLAD_FAST_GB = 64;                  // gather 批大小
+constexpr uint32_t SMLAD_FAST_NGB = SMLAD_FAST_COLSH / SMLAD_FAST_GB; // 5
+constexpr uint32_t SMLAD_FAST_NCH = 2;                  // MM1 分块数
+constexpr uint32_t SMLAD_FAST_BC = SMLAD_FAST_COLS / SMLAD_FAST_NCH;  // 320
+constexpr uint32_t SMLAD_FAST_ROWE = SMLAD_FAST_H * SMLAD_FAST_COLS;     // 10240
+constexpr uint32_t SMLAD_FAST_ROWEH = SMLAD_FAST_HH * SMLAD_FAST_COLS;   // 5120
+constexpr uint32_t SMLAD_FAST_BCE = SMLAD_FAST_H * SMLAD_FAST_BC;        // 5120
+constexpr uint32_t SMLAD_FAST_BCEH = SMLAD_FAST_HH * SMLAD_FAST_BC;      // 2560
+constexpr uint32_t SMLAD_FAST_ACCE = SMLAD_FAST_H * SMLAD_FAST_D;        // 8192
+constexpr uint32_t SMLAD_FAST_ACCEH = SMLAD_FAST_HH * SMLAD_FAST_D;      // 4096
+constexpr uint32_t SMLAD_FAST_KVE = SMLAD_FAST_COLS * SMLAD_FAST_D;      // 327680
+constexpr uint32_t SMLAD_FAST_KVGB = SMLAD_FAST_GB * SMLAD_FAST_D;       // 32768
+constexpr float SMLAD_FAST_NEG_MAX = -3.402823466e+38F;
 
-// 跨核旗标（tag 2..9；与本核内官方路径互斥不共存）
-constexpr uint32_t SMLAD_FAST_F_KV_READY = 2;           // + slot(0/1)：双 AIV 已写 wsKv 各自半区
-constexpr uint32_t SMLAD_FAST_F_MM1_DONE = 4;           // + slot：AIC 已写 wsMm1
-constexpr uint32_t SMLAD_FAST_F_P_READY = 6;            // + slot：双 AIV 已写 wsP 各自半区
-constexpr uint32_t SMLAD_FAST_F_MM2_DONE = 8;           // + slot：AIC 已写 wsMm2
+// 跨核旗标（tag 2..9）
+constexpr uint32_t SMLAD_FAST_F_KV_READY = 2;
+constexpr uint32_t SMLAD_FAST_F_MM1_DONE = 4;           // AIC 已写 wsMm1（两块都完成）
+constexpr uint32_t SMLAD_FAST_F_P_READY = 6;
+constexpr uint32_t SMLAD_FAST_F_MM2_DONE = 8;
 
 template <typename SMLADT>
 class SparseFlashMlaDecodeCsaFast {
@@ -99,15 +95,14 @@ private:
     __aicore__ inline void RunCube(uint32_t token);
     __aicore__ inline void RunVector(uint32_t token);
     __aicore__ inline uint32_t ReqOfToken(uint32_t token);
-    __aicore__ inline void GatherHalf(uint32_t token, uint32_t chunk);
-    __aicore__ inline void SoftmaxHalf(uint32_t chunk);
+    __aicore__ inline void GatherAll(uint32_t token);
+    __aicore__ inline void SoftmaxFull();
     __aicore__ inline void Finalize(uint32_t token);
-    __aicore__ inline float ScalarExp(float x);
 
     const SparseFlashMlaDecodeTilingData *__restrict tilingData = nullptr;
     TPipe *pipe = nullptr;
     uint32_t aiCoreIdx = 0;
-    uint32_t subBlk = 0;         // 0/1：本 AIV 的子块号（行/列半区）
+    uint32_t subBlk = 0;
     uint32_t numAic = 1;
     uint32_t bSize = 1;
     float smScale = 1.0f;
@@ -116,12 +111,12 @@ private:
     uint32_t oriMaxBlk = 0;
     uint32_t cmpMaxBlk = 0;
     bool hasSinks = false;
-    // 本核事件（FetchEventID 托管）
-    event_t evM2V;   // MTE2→V（GM 读回→向量用）
-    event_t evV3;    // V→MTE3（向量产出→拷出）
-    event_t ev23;    // MTE2→MTE3（gather 入→拷出）
-    event_t ev32;    // MTE3→MTE2（kv 拷出→mm2 读入复用）
-    event_t evV2;    // V→MTE2（acc 用完→下块 gather）
+    event_t evM2V;
+    event_t evV3;
+    event_t ev23;
+    event_t ev32;
+    event_t evV2;
+    event_t evFixM;
 
     GlobalTensor<Q_T> queryGm;
     GlobalTensor<KV_T> oriKvGm;
@@ -135,23 +130,27 @@ private:
     GlobalTensor<T> sinksGm;
     GlobalTensor<OUT_T> outGm;
 
-    GlobalTensor<KV_T> wsKvGm;   // [T][2][BC*D]
-    GlobalTensor<T> wsMm1Gm;     // [T][2][H*BC]
-    GlobalTensor<KV_T> wsPGm;    // [T][2][H*BC]
-    GlobalTensor<T> wsMm2Gm;     // [T][2][H*D]
+    GlobalTensor<KV_T> wsKvGm;   // [COLS*D]
+    GlobalTensor<T> wsMm1Gm;     // [H*COLS]（两块拼接写入）
+    GlobalTensor<KV_T> wsPGm;    // [H*COLS]
+    GlobalTensor<T> wsMm2Gm;     // [H*D]
 
-    // AIV UB
-    LocalTensor<KV_T> kvUb;      // 64KB：本子块 64 行 gather 中转 / mm2 读回复用
-    LocalTensor<T> mm1Ub;        // 4KB+尾：mm1 读回 + softmax 工作区
-    LocalTensor<KV_T> pUb;       // 2KB：P bf16（本子块 8 行）
-    LocalTensor<T> accUb;        // 16KB（本子块 8 行）
-    LocalTensor<T> maskUb;       // 64 f32：0 / -FLT_MAX
-    LocalTensor<T> mask2dUb;     // 4KB：[8,128] 列屏蔽
-    LocalTensor<T> shiftUb;      // 4KB：[8,128] 行移位（独立，防跨块污染——实证）
-    LocalTensor<T> tmpUb;        // 64B：ScalarExp 通道
-    LocalTensor<T> rowMaxUb;     // 8（mm1 尾部）
-    LocalTensor<T> rowSumUb;
-    LocalTensor<T> sinkUb;
+    // AIV UB（Init 一次性分配）
+    TBuf<> kvBuf;
+    TBuf<> mm1Buf;
+    TBuf<> pBuf;
+    TBuf<> mm2Buf;
+    TBuf<> maskBuf;
+    TBuf<> mask2dBuf;
+    TBuf<> tmpBuf;
+    LocalTensor<KV_T> kvUb;      // 64KB：gather 批缓冲
+    LocalTensor<T> mm1Ub;        // 20KB+尾
+    LocalTensor<KV_T> pUb;       // 10KB
+    LocalTensor<T> mm2Ub;        // 16KB：mm2 读回 / out 复用
+    LocalTensor<T> maskBatchUb;  // 64 f32
+    LocalTensor<T> mask2dUb;     // 20KB：列屏蔽→行移位复用
+    LocalTensor<T> tmpUb;        // 2KB
+    LocalTensor<T> sinkUb;       // 8 f32（mm1 尾部）
 };
 
 // ============================================================ Init
@@ -201,22 +200,38 @@ __aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::Init(
 
     __gm__ uint8_t *user = GetUserWorkspace(workspace);
     const uint32_t totalQ = tiling->fastParams.totalQTokens;
-    constexpr uint64_t kvSlotB = (uint64_t)SMLAD_FAST_KV_E * sizeof(KV_T);   // 128KB
-    constexpr uint64_t mm1SlotB = (uint64_t)SMLAD_FAST_ROW_E * sizeof(T);    // 8KB
-    constexpr uint64_t pSlotB = (uint64_t)SMLAD_FAST_ROW_E * sizeof(KV_T);   // 4KB
-    constexpr uint64_t mm2SlotB = (uint64_t)SMLAD_FAST_ACC_E * sizeof(T);    // 32KB
-    const uint64_t kvBase = 0;
-    const uint64_t mm1Base = (uint64_t)totalQ * 2 * kvSlotB;
-    const uint64_t pBase = mm1Base + (uint64_t)totalQ * 2 * mm1SlotB;
-    const uint64_t mm2Base = pBase + (uint64_t)totalQ * 2 * pSlotB;
-    wsKvGm.SetGlobalBuffer((__gm__ KV_T *)(user + kvBase), (uint64_t)totalQ * 2 * SMLAD_FAST_KV_E);
-    wsMm1Gm.SetGlobalBuffer((__gm__ T *)(user + mm1Base), (uint64_t)totalQ * 2 * SMLAD_FAST_ROW_E);
-    wsPGm.SetGlobalBuffer((__gm__ KV_T *)(user + pBase), (uint64_t)totalQ * 2 * SMLAD_FAST_ROW_E);
-    wsMm2Gm.SetGlobalBuffer((__gm__ T *)(user + mm2Base), (uint64_t)totalQ * 2 * SMLAD_FAST_ACC_E);
+    constexpr uint64_t kvB = (uint64_t)SMLAD_FAST_KVE * sizeof(KV_T);      // 640KB
+    constexpr uint64_t mm1B = (uint64_t)SMLAD_FAST_ROWE * sizeof(T);       // 40KB
+    constexpr uint64_t pB = (uint64_t)SMLAD_FAST_ROWE * sizeof(KV_T);      // 20KB
+    constexpr uint64_t mm2B = (uint64_t)SMLAD_FAST_ACCE * sizeof(T);       // 32KB
+    const uint64_t mm1Base = (uint64_t)totalQ * kvB;
+    const uint64_t pBase = mm1Base + (uint64_t)totalQ * mm1B;
+    const uint64_t mm2Base = pBase + (uint64_t)totalQ * pB;
+    wsKvGm.SetGlobalBuffer((__gm__ KV_T *)(user), (uint64_t)totalQ * SMLAD_FAST_KVE);
+    wsMm1Gm.SetGlobalBuffer((__gm__ T *)(user + mm1Base), (uint64_t)totalQ * SMLAD_FAST_ROWE);
+    wsPGm.SetGlobalBuffer((__gm__ KV_T *)(user + pBase), (uint64_t)totalQ * SMLAD_FAST_ROWE);
+    wsMm2Gm.SetGlobalBuffer((__gm__ T *)(user + mm2Base), (uint64_t)totalQ * SMLAD_FAST_ACCE);
 
     if ASCEND_IS_AIC {
         mm1.Init(&tiling->fastParams.mm1Tiling, tPipe);
         mm2.Init(&tiling->fastParams.mm2Tiling, tPipe);
+        evFixM = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::FIX_M));
+    } else {
+        pipe->InitBuffer(kvBuf, SMLAD_FAST_KVGB * sizeof(KV_T));
+        pipe->InitBuffer(mm1Buf, (SMLAD_FAST_ROWEH + 64) * sizeof(T));
+        pipe->InitBuffer(pBuf, SMLAD_FAST_ROWEH * sizeof(KV_T));
+        pipe->InitBuffer(mm2Buf, SMLAD_FAST_ACCEH * sizeof(T));
+        pipe->InitBuffer(maskBuf, SMLAD_FAST_GB * sizeof(T) + 32);
+        pipe->InitBuffer(mask2dBuf, SMLAD_FAST_ROWEH * sizeof(T));
+        pipe->InitBuffer(tmpBuf, 2048);
+        kvUb = kvBuf.Get<KV_T>();
+        mm1Ub = mm1Buf.Get<T>();
+        pUb = pBuf.Get<KV_T>();
+        mm2Ub = mm2Buf.Get<T>();
+        maskBatchUb = maskBuf.Get<T>();
+        mask2dUb = mask2dBuf.Get<T>();
+        tmpUb = tmpBuf.Get<T>();
+        sinkUb = mm1Ub[SMLAD_FAST_ROWEH];
     }
 }
 
@@ -233,50 +248,39 @@ __aicore__ inline uint32_t SparseFlashMlaDecodeCsaFast<SMLADT>::ReqOfToken(uint3
     return bSize - 1;
 }
 
-// ============================================================ AIC
+// ============================================================ AIC：2×MM1 + 1×MM2
 template <typename SMLADT>
 __aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::RunCube(uint32_t token)
 {
-    constexpr uint64_t kvSlotE = SMLAD_FAST_KV_E;
-    constexpr uint64_t rowSlotE = SMLAD_FAST_ROW_E;
-    constexpr uint64_t accSlotE = SMLAD_FAST_ACC_E;
-    const uint64_t tokenKv = (uint64_t)token * 2 * kvSlotE;
-    const uint64_t tokenRow = (uint64_t)token * 2 * rowSlotE;
-    const uint64_t tokenAcc = (uint64_t)token * 2 * accSlotE;
-    const uint64_t qOff = (uint64_t)token * SMLAD_FAST_ACC_E;
+    const uint64_t qOff = (uint64_t)token * SMLAD_FAST_ACCE;
+    const uint64_t kvOff = (uint64_t)token * SMLAD_FAST_KVE;
 
-    for (uint32_t c = 0; c < SMLAD_FAST_NCHUNK; c++) {
-        const uint32_t slot = c & 1U;
-        CrossCoreWaitFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_MTE3>(SMLAD_FAST_F_KV_READY + slot);
+    CrossCoreWaitFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_MTE3>(SMLAD_FAST_F_KV_READY);
+    for (uint32_t c = 0; c < SMLAD_FAST_NCH; c++) {
         mm1.SetOrgShape(SMLAD_FAST_H, SMLAD_FAST_BC, SMLAD_FAST_D);
         mm1.SetSingleShape(SMLAD_FAST_H, SMLAD_FAST_BC, SMLAD_FAST_D);
         mm1.SetTensorA(queryGm[qOff], false);
-        mm1.SetTensorB(wsKvGm[tokenKv + slot * kvSlotE], true);
-        mm1.template IterateAll<false>(wsMm1Gm[tokenRow + slot * rowSlotE], 0);
-        CrossCoreSetFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_FIX>(SMLAD_FAST_F_MM1_DONE + slot);
-
-        CrossCoreWaitFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_MTE3>(SMLAD_FAST_F_P_READY + slot);
-        mm2.SetOrgShape(SMLAD_FAST_H, SMLAD_FAST_D, SMLAD_FAST_BC);
-        mm2.SetSingleShape(SMLAD_FAST_H, SMLAD_FAST_D, SMLAD_FAST_BC);
-        mm2.SetTensorA(wsPGm[tokenRow + slot * rowSlotE], false);
-        mm2.SetTensorB(wsKvGm[tokenKv + slot * kvSlotE], false);
-        mm2.template IterateAll<false>(wsMm2Gm[tokenAcc + slot * accSlotE], 0);
-        CrossCoreSetFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_FIX>(SMLAD_FAST_F_MM2_DONE + slot);
+        mm1.SetTensorB(wsKvGm[kvOff + (uint64_t)c * SMLAD_FAST_BC * SMLAD_FAST_D], true);
+        mm1.template IterateAll<false>(wsMm1Gm[(uint64_t)token * SMLAD_FAST_ROWE + (uint64_t)c * SMLAD_FAST_BCE], 0);
+        SetFlag<HardEvent::FIX_M>(evFixM);   // 等 fixpipe 落盘（官方 ComputeMm1 同款握手）
+        WaitFlag<HardEvent::FIX_M>(evFixM);
     }
+    CrossCoreSetFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_FIX>(SMLAD_FAST_F_MM1_DONE);
+
+    CrossCoreWaitFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_MTE3>(SMLAD_FAST_F_P_READY);
+    mm2.SetOrgShape(SMLAD_FAST_H, SMLAD_FAST_D, SMLAD_FAST_COLS);
+    mm2.SetSingleShape(SMLAD_FAST_H, SMLAD_FAST_D, SMLAD_FAST_COLS);
+    mm2.SetTensorA(wsPGm[(uint64_t)token * SMLAD_FAST_ROWE], false);
+    mm2.SetTensorB(wsKvGm[kvOff], false);
+    mm2.template IterateAll<false>(wsMm2Gm[(uint64_t)token * SMLAD_FAST_ACCE], 0);
+    SetFlag<HardEvent::FIX_M>(evFixM);
+    WaitFlag<HardEvent::FIX_M>(evFixM);
+    CrossCoreSetFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_FIX>(SMLAD_FAST_F_MM2_DONE);
 }
 
-// 标量 exp（设备侧无 expf）：借 8 元素向量 Exp 通道
+// ============================================================ AIV: gather 320 列（5 批过 UB）
 template <typename SMLADT>
-__aicore__ inline float SparseFlashMlaDecodeCsaFast<SMLADT>::ScalarExp(float x)
-{
-    tmpUb.SetValue(0, x);
-    Exp(tmpUb, tmpUb, 8);
-    return tmpUb.GetValue(0);
-}
-
-// ============================================================ AIV: gather（本子块 64 列）
-template <typename SMLADT>
-__aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::GatherHalf(uint32_t token, uint32_t chunk)
+__aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::GatherAll(uint32_t token)
 {
     const uint32_t b = ReqOfToken(token);
     const int32_t cuLo = cuQGm.GetValue(b);
@@ -284,9 +288,7 @@ __aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::GatherHalf(uint32_t 
     const int32_t actS2 = seqOriGm.GetValue(b);
     const int32_t actCmpS2 = seqCmpGm.GetValue(b);
     const int32_t tokenInReq = (int32_t)token - cuLo;
-    const uint64_t kvSlotE = SMLAD_FAST_KV_E;
-    const uint32_t slot = chunk & 1U;
-    const uint32_t colBase = chunk * SMLAD_FAST_BC + subBlk * SMLAD_FAST_BH;
+    const uint64_t kvBase = (uint64_t)token * SMLAD_FAST_KVE + (uint64_t)subBlk * SMLAD_FAST_COLSH * SMLAD_FAST_D;
 
     DataCopyExtParams cp;
     cp.blockCount = 1;
@@ -295,178 +297,158 @@ __aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::GatherHalf(uint32_t 
     cp.dstStride = 0;
     DataCopyPadExtParams<KV_T> pad{false, 0, 0, 0};
 
-    uint32_t nInvalid = 0;
-    for (uint32_t j = 0; j < SMLAD_FAST_BH; j++) {
-        const uint32_t col = colBase + j;
-        int64_t elemOff = -1;
-        if (col < SMLAD_FAST_W) {
-            const int32_t pos = actS2 - actS1 + tokenInReq;
-            const int32_t o = pos - (int32_t)(SMLAD_FAST_W - 1) + (int32_t)col;
-            if (o >= 0 && o <= pos) {
-                const int32_t blk = obtGm.GetValue((uint64_t)b * oriMaxBlk + (uint64_t)(o / (int32_t)SMLAD_FAST_W));
-                if (blk >= 0) {
-                    elemOff = (int64_t)blk * oriKvStride0 + (int64_t)(o % (int32_t)SMLAD_FAST_W) * SMLAD_FAST_D;
+    Duplicate(mask2dUb, (T)0, SMLAD_FAST_ROWEH);
+    SetFlag<HardEvent::V_MTE2>(evV2);
+    WaitFlag<HardEvent::V_MTE2>(evV2);
+
+    for (uint32_t g = 0; g < SMLAD_FAST_NGB; g++) {
+        if (g > 0) {
+            SetFlag<HardEvent::MTE3_MTE2>(ev32); // 前批拷出完成 → 本批 gather 复用 kvUb
+            WaitFlag<HardEvent::MTE3_MTE2>(ev32);
+        }
+        Duplicate(maskBatchUb, (T)0, SMLAD_FAST_GB);
+        SetFlag<HardEvent::V_MTE2>(evV2);
+        WaitFlag<HardEvent::V_MTE2>(evV2);
+        uint32_t nInvalid = 0;
+        for (uint32_t j = 0; j < SMLAD_FAST_GB; j++) {
+            const uint32_t col = subBlk * SMLAD_FAST_COLSH + g * SMLAD_FAST_GB + j;
+            int64_t elemOff = -1;
+            if (col < SMLAD_FAST_W) {
+                const int32_t pos = actS2 - actS1 + tokenInReq;
+                const int32_t o = pos - (int32_t)(SMLAD_FAST_W - 1) + (int32_t)col;
+                if (o >= 0 && o <= pos) {
+                    const int32_t blk =
+                        obtGm.GetValue((uint64_t)b * oriMaxBlk + (uint64_t)(o / (int32_t)SMLAD_FAST_W));
+                    if (blk >= 0) {
+                        elemOff = (int64_t)blk * oriKvStride0 + (int64_t)(o % (int32_t)SMLAD_FAST_W) * SMLAD_FAST_D;
+                    }
+                }
+                if (elemOff >= 0) {
+                    DataCopyPad(kvUb[(uint64_t)j * SMLAD_FAST_D], oriKvGm[elemOff], cp, pad);
+                }
+            } else {
+                const int32_t idx = topkGm.GetValue((uint64_t)token * SMLAD_FAST_K + (col - SMLAD_FAST_W));
+                if (idx >= 0 && idx < actCmpS2) {
+                    const int32_t blk =
+                        cbtGm.GetValue((uint64_t)b * cmpMaxBlk + (uint64_t)(idx / (int32_t)SMLAD_FAST_W));
+                    if (blk >= 0) {
+                        elemOff = (int64_t)blk * cmpKvStride0 + (int64_t)(idx % (int32_t)SMLAD_FAST_W) * SMLAD_FAST_D;
+                    }
+                }
+                if (elemOff >= 0) {
+                    DataCopyPad(kvUb[(uint64_t)j * SMLAD_FAST_D], cmpKvGm[elemOff], cp, pad);
                 }
             }
-            if (elemOff >= 0) {
-                DataCopyPad(kvUb[(uint64_t)j * SMLAD_FAST_D], oriKvGm[elemOff], cp, pad);
+            if (elemOff < 0) {
+                maskBatchUb.SetValue(j, SMLAD_FAST_NEG_MAX);
+                nInvalid++;
             }
-        } else {
-            const int32_t idx = topkGm.GetValue((uint64_t)token * SMLAD_FAST_K + (col - SMLAD_FAST_W));
-            if (idx >= 0 && idx < actCmpS2) {
-                const int32_t blk = cbtGm.GetValue((uint64_t)b * cmpMaxBlk + (uint64_t)(idx / (int32_t)SMLAD_FAST_W));
-                if (blk >= 0) {
-                    elemOff = (int64_t)blk * cmpKvStride0 + (int64_t)(idx % (int32_t)SMLAD_FAST_W) * SMLAD_FAST_D;
+        }
+        if (nInvalid > 0) {
+            for (uint32_t j = 0; j < SMLAD_FAST_GB; j++) {
+                if (maskBatchUb.GetValue(j) < 0) {
+                    Duplicate(kvUb[(uint64_t)j * SMLAD_FAST_D], (KV_T)0, SMLAD_FAST_D);
                 }
             }
-            if (elemOff >= 0) {
-                DataCopyPad(kvUb[(uint64_t)j * SMLAD_FAST_D], cmpKvGm[elemOff], cp, pad);
-            }
+            SetFlag<HardEvent::V_MTE3>(evV3);
+            WaitFlag<HardEvent::V_MTE3>(evV3);
         }
-        if (elemOff < 0) {
-            maskUb.SetValue(j, SMLAD_FAST_NEG_MAX);
-            nInvalid++;
-        }
-    }
-    if (nInvalid > 0) {
-        for (uint32_t j = 0; j < SMLAD_FAST_BH; j++) {
-            if (maskUb.GetValue(j) < 0) {
-                Duplicate(kvUb[(uint64_t)j * SMLAD_FAST_D], (KV_T)0, SMLAD_FAST_D);
-            }
-        }
+        SetFlag<HardEvent::MTE2_MTE3>(ev23);
+        WaitFlag<HardEvent::MTE2_MTE3>(ev23);
+        DataCopy(wsKvGm[kvBase + (uint64_t)g * SMLAD_FAST_KVGB], kvUb, SMLAD_FAST_KVGB);
+        // 屏蔽批广播（标量 SetValue→向量 Adds 已知竞争，稀疏无效列路径挂账）
         SetFlag<HardEvent::V_MTE3>(evV3);
         WaitFlag<HardEvent::V_MTE3>(evV3);
+        for (uint32_t h = 0; h < SMLAD_FAST_HH; h++) {
+            Adds(mask2dUb[h * SMLAD_FAST_COLS + subBlk * SMLAD_FAST_COLSH + g * SMLAD_FAST_GB], maskBatchUb, (T)0,
+                 SMLAD_FAST_GB);
+        }
     }
-    // 无条件重建本子块列半区的屏蔽（防上一块陈旧 -inf 残留）
-    for (uint32_t h = 0; h < SMLAD_FAST_HH; h++) {
-        Adds(mask2dUb[h * SMLAD_FAST_BC + subBlk * SMLAD_FAST_BH], maskUb, (T)0, SMLAD_FAST_BH);
-    }
-    SetFlag<HardEvent::MTE2_MTE3>(ev23);
-    WaitFlag<HardEvent::MTE2_MTE3>(ev23);
-    const uint64_t dstOff = (uint64_t)token * 2 * kvSlotE + slot * kvSlotE +
-                            (uint64_t)subBlk * SMLAD_FAST_KVH_E;
-    DataCopy(wsKvGm[dstOff], kvUb, SMLAD_FAST_KVH_E);
-    CrossCoreSetFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_MTE3>(SMLAD_FAST_F_KV_READY + slot);
+    CrossCoreSetFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_MTE3>(SMLAD_FAST_F_KV_READY);
 }
 
-// ============================================================ AIV: 分块 online softmax（本子块 8 行）
+// ============================================================ AIV: 单趟 softmax（8 行 × 640 列）
 template <typename SMLADT>
-__aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::SoftmaxHalf(uint32_t chunk)
+__aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::SoftmaxFull()
 {
-    constexpr uint32_t nRow = SMLAD_FAST_HH;   // 8
-    constexpr uint32_t nCol = SMLAD_FAST_BC;   // 128（列内偏移由 wsMm1 半区读入体现）
+    constexpr uint32_t nRow = SMLAD_FAST_HH;
+    constexpr uint32_t nCol = SMLAD_FAST_COLS;
     LocalTensor<T> mm1 = mm1Ub;
 
-    Muls(mm1, mm1, smScale, SMLAD_FAST_ROWH_E);
-    Add(mm1, mm1, mask2dUb, SMLAD_FAST_ROWH_E);
-    T newMax[nRow];
+    Muls(mm1, mm1, smScale, SMLAD_FAST_ROWEH);
+    Add(mm1, mm1, mask2dUb, SMLAD_FAST_ROWEH); // 列屏蔽在此消费
+    T rowMax[nRow];
     for (uint32_t h = 0; h < nRow; h++) {
         LocalTensor<T> row = mm1[h * nCol];
-        Max(tmpUb, row, row[nCol / 2], nCol / 2);
-        Max(tmpUb, tmpUb, tmpUb[nCol / 4], nCol / 4);
-        Max(tmpUb, tmpUb, tmpUb[nCol / 8], nCol / 8);
+        Max(tmpUb, row, row[nCol / 2], nCol / 2); // 640→320（count 均 8 倍数）
+        Max(tmpUb, tmpUb, tmpUb[160], 160);
+        Max(tmpUb, tmpUb, tmpUb[80], 80);
+        Max(tmpUb, tmpUb, tmpUb[40], 40);        // →40，余标量
         T m = tmpUb.GetValue(0);
-        for (uint32_t e = 1; e < 8; e++) {
+        for (uint32_t e = 1; e < 40; e++) {
             T v = tmpUb.GetValue(e);
             if (v > m) {
                 m = v;
             }
         }
-        newMax[h] = m;
+        rowMax[h] = m;
+        Duplicate(mask2dUb[h * nCol], -m, nCol); // mask 已消费，复用为行移位
     }
-    T corr[nRow];
-    for (uint32_t h = 0; h < nRow; h++) {
-        const T oldMax = rowMaxUb.GetValue(h);
-        const T oldSum = rowSumUb.GetValue(h);
-        const T m = Max(newMax[h], oldMax);
-        corr[h] = ScalarExp(oldMax - m);
-        rowMaxUb.SetValue(h, m);
-        rowSumUb.SetValue(h, oldSum * corr[h]);
-        Duplicate(shiftUb[h * nCol], -m, nCol);
-        Muls(accUb[h * SMLAD_FAST_D], accUb[h * SMLAD_FAST_D], corr[h], SMLAD_FAST_D);
-    }
-    Add(mm1, mm1, shiftUb, SMLAD_FAST_ROWH_E);
-    Exp(mm1, mm1, SMLAD_FAST_ROWH_E);
+    Add(mm1, mm1, mask2dUb, SMLAD_FAST_ROWEH);
+    Exp(mm1, mm1, SMLAD_FAST_ROWEH);
     for (uint32_t h = 0; h < nRow; h++) {
         LocalTensor<T> row = mm1[h * nCol];
         Add(tmpUb, row, row[nCol / 2], nCol / 2);
-        Add(tmpUb, tmpUb, tmpUb[nCol / 4], nCol / 4);
-        Add(tmpUb, tmpUb, tmpUb[nCol / 8], nCol / 8);
+        Add(tmpUb, tmpUb, tmpUb[160], 160);
+        Add(tmpUb, tmpUb, tmpUb[80], 80);
+        Add(tmpUb, tmpUb, tmpUb[40], 40);
         T s = (T)0;
-        for (uint32_t e = 0; e < 8; e++) {
+        for (uint32_t e = 0; e < 40; e++) {
             s = s + tmpUb.GetValue(e);
         }
-        rowSumUb.SetValue(h, rowSumUb.GetValue(h) + s);
+        mask2dUb.SetValue(h * nCol, s);          // 行和暂存（标量读回）
     }
-    Cast(pUb, mm1, RoundMode::CAST_RINT, SMLAD_FAST_ROWH_E);
+    for (uint32_t h = 0; h < nRow; h++) {
+        mask2dUb.SetValue(h * nCol + 1, rowMax[h]); // 行 max 暂存
+    }
+    Cast(pUb, mm1, RoundMode::CAST_RINT, SMLAD_FAST_ROWEH);
 }
 
-// ============================================================ AIV: 收尾（本子块 8 行）
+// ============================================================ AIV: 收尾（8 行）
 template <typename SMLADT>
 __aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::Finalize(uint32_t token)
 {
+    constexpr uint32_t nCol = SMLAD_FAST_COLS;
     for (uint32_t h = 0; h < SMLAD_FAST_HH; h++) {
+        const T sum = mask2dUb.GetValue(h * nCol);
+        const T m = mask2dUb.GetValue(h * nCol + 1);
         const T sink = sinkUb.GetValue(h);
-        const T m = rowMaxUb.GetValue(h);
-        const T den = rowSumUb.GetValue(h) + ScalarExp(sink - m);
+        Duplicate(tmpUb, sink - m, 8); // 标量经立即数通道
+        Exp(tmpUb, tmpUb, 8);
+        const T den = sum + tmpUb.GetValue(0);
         const T inv = (den > (T)0) ? ((T)1 / den) : (T)0;
-        Muls(accUb[h * SMLAD_FAST_D], accUb[h * SMLAD_FAST_D], inv, SMLAD_FAST_D);
+        Muls(mm2Ub[h * SMLAD_FAST_D], mm2Ub[h * SMLAD_FAST_D], inv, SMLAD_FAST_D);
     }
-    LocalTensor<OUT_T> outUb = kvUb.template ReinterpretCast<OUT_T>();
+    LocalTensor<OUT_T> outUb = mm2Ub.template ReinterpretCast<OUT_T>(); // 前 8KB 复用
     SetFlag<HardEvent::V_MTE2>(evV2);
     WaitFlag<HardEvent::V_MTE2>(evV2);
-    Cast(outUb, accUb, RoundMode::CAST_RINT, SMLAD_FAST_ACCH_E);
+    Cast(outUb, mm2Ub, RoundMode::CAST_RINT, SMLAD_FAST_ACCEH);
     SetFlag<HardEvent::V_MTE3>(evV3);
     WaitFlag<HardEvent::V_MTE3>(evV3);
-    DataCopy(outGm[(uint64_t)token * SMLAD_FAST_ACC_E + (uint64_t)subBlk * SMLAD_FAST_ACCH_E], outUb,
-             SMLAD_FAST_ACCH_E);
+    DataCopy(outGm[(uint64_t)token * SMLAD_FAST_ACCE + (uint64_t)subBlk * SMLAD_FAST_ACCEH], outUb,
+             SMLAD_FAST_ACCEH);
 }
 
-// ============================================================ AIV 主流程（双工人同构）
+// ============================================================ AIV 主流程
 template <typename SMLADT>
 __aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::RunVector(uint32_t token)
 {
-    // UB 预算 ≈ 64K(kv) + 5K(mm1+尾) + 2K(p) + 16K(acc) + 0.3K(mask) + 4K(mask2d) + 64B(tmp)
     evM2V = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
     evV3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
     ev23 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_MTE3));
     ev32 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
     evV2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE2));
-    TBuf<> kvBuf;
-    TBuf<> mm1Buf;
-    TBuf<> pBuf;
-    TBuf<> accBuf;
-    TBuf<> maskBuf;
-    TBuf<> mask2dBuf;
-    TBuf<> shiftBuf;
-    TBuf<> tmpBuf;
-    pipe->InitBuffer(kvBuf, SMLAD_FAST_KVH_E * sizeof(KV_T));
-    pipe->InitBuffer(mm1Buf, (SMLAD_FAST_ROWH_E + 64) * sizeof(T));
-    pipe->InitBuffer(pBuf, SMLAD_FAST_ROWH_E * sizeof(KV_T));
-    pipe->InitBuffer(accBuf, SMLAD_FAST_ACCH_E * sizeof(T));
-    pipe->InitBuffer(maskBuf, SMLAD_FAST_BH * sizeof(T) + 32);
-    pipe->InitBuffer(mask2dBuf, SMLAD_FAST_ROWH_E * sizeof(T));
-    pipe->InitBuffer(shiftBuf, SMLAD_FAST_ROWH_E * sizeof(T));
-    pipe->InitBuffer(tmpBuf, 64);
-    kvUb = kvBuf.Get<KV_T>();
-    mm1Ub = mm1Buf.Get<T>();
-    pUb = pBuf.Get<KV_T>();
-    accUb = accBuf.Get<T>();
-    maskUb = maskBuf.Get<T>();
-    mask2dUb = mask2dBuf.Get<T>();
-    shiftUb = shiftBuf.Get<T>();
-    tmpUb = tmpBuf.Get<T>();
-    rowMaxUb = mm1Ub[SMLAD_FAST_ROWH_E];
-    rowSumUb = mm1Ub[SMLAD_FAST_ROWH_E + 16];
-    sinkUb = mm1Ub[SMLAD_FAST_ROWH_E + 32];
 
-    Duplicate(maskUb, (T)0, SMLAD_FAST_BH);
-    Duplicate(mask2dUb, (T)0, SMLAD_FAST_ROWH_E);
-    Duplicate(accUb, (T)0, SMLAD_FAST_ACCH_E);
-    for (uint32_t h = 0; h < SMLAD_FAST_HH; h++) {
-        rowMaxUb.SetValue(h, SMLAD_FAST_NEG_MAX);
-        rowSumUb.SetValue(h, (T)0);
-    }
     if (hasSinks) {
         DataCopy(sinkUb, sinksGm[(uint64_t)subBlk * SMLAD_FAST_HH], SMLAD_FAST_HH);
         SetFlag<HardEvent::MTE2_V>(evM2V);
@@ -474,42 +456,27 @@ __aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::RunVector(uint32_t t
     } else {
         Duplicate(sinkUb, (T)0, SMLAD_FAST_HH);
     }
-    SetFlag<HardEvent::V_MTE2>(evV2);
-    WaitFlag<HardEvent::V_MTE2>(evV2);
 
-    constexpr uint64_t rowSlotE = SMLAD_FAST_ROW_E;
-    constexpr uint64_t accSlotE = SMLAD_FAST_ACC_E;
-    const uint64_t tokenRow = (uint64_t)token * 2 * rowSlotE;
-    const uint64_t tokenAcc = (uint64_t)token * 2 * accSlotE;
-    LocalTensor<T> mm2Ub = kvUb.template ReinterpretCast<T>();
+    GatherAll(token);
+    CrossCoreWaitFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_FIX>(SMLAD_FAST_F_MM1_DONE);
+    DataCopy(mm1Ub, wsMm1Gm[(uint64_t)token * SMLAD_FAST_ROWE + (uint64_t)subBlk * SMLAD_FAST_ROWEH],
+             SMLAD_FAST_ROWEH);
+    SetFlag<HardEvent::MTE2_V>(evM2V);
+    WaitFlag<HardEvent::MTE2_V>(evM2V);
+    SoftmaxFull();
+    SetFlag<HardEvent::V_MTE3>(evV3);
+    WaitFlag<HardEvent::V_MTE3>(evV3);
+    DataCopy(wsPGm[(uint64_t)token * SMLAD_FAST_ROWE + (uint64_t)subBlk * SMLAD_FAST_ROWEH], pUb,
+             SMLAD_FAST_ROWEH);
+    CrossCoreSetFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_MTE3>(SMLAD_FAST_F_P_READY);
 
-    for (uint32_t c = 0; c < SMLAD_FAST_NCHUNK; c++) {
-        const uint32_t slot = c & 1U;
-        GatherHalf(token, c);
-        CrossCoreWaitFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_FIX>(SMLAD_FAST_F_MM1_DONE + slot);
-        DataCopy(mm1Ub, wsMm1Gm[tokenRow + slot * rowSlotE + (uint64_t)subBlk * SMLAD_FAST_ROWH_E],
-                 SMLAD_FAST_ROWH_E);
-        SetFlag<HardEvent::MTE2_V>(evM2V);
-        WaitFlag<HardEvent::MTE2_V>(evM2V);
-        SoftmaxHalf(c);
-        SetFlag<HardEvent::V_MTE3>(evV3);
-        WaitFlag<HardEvent::V_MTE3>(evV3);
-        DataCopy(wsPGm[tokenRow + slot * rowSlotE + (uint64_t)subBlk * SMLAD_FAST_ROWH_E], pUb,
-                 SMLAD_FAST_ROWH_E);
-        CrossCoreSetFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_MTE3>(SMLAD_FAST_F_P_READY + slot);
-        CrossCoreWaitFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_FIX>(SMLAD_FAST_F_MM2_DONE + slot);
-        SetFlag<HardEvent::MTE3_MTE2>(ev32);
-        WaitFlag<HardEvent::MTE3_MTE2>(ev32);
-        DataCopy(mm2Ub, wsMm2Gm[tokenAcc + slot * accSlotE + (uint64_t)subBlk * SMLAD_FAST_ACCH_E],
-                 SMLAD_FAST_ACCH_E);
-        SetFlag<HardEvent::MTE2_V>(evM2V);
-        WaitFlag<HardEvent::MTE2_V>(evM2V);
-        Add(accUb, accUb, mm2Ub, SMLAD_FAST_ACCH_E);
-        SetFlag<HardEvent::V_MTE2>(evV2);
-        WaitFlag<HardEvent::V_MTE2>(evV2);
-        Duplicate(maskUb, (T)0, SMLAD_FAST_BH);
-    }
+    CrossCoreWaitFlag<ConstInfo::SMLAD_SYNC_MODE2, PIPE_FIX>(SMLAD_FAST_F_MM2_DONE);
+    DataCopy(mm2Ub, wsMm2Gm[(uint64_t)token * SMLAD_FAST_ACCE + (uint64_t)subBlk * SMLAD_FAST_ACCEH],
+             SMLAD_FAST_ACCEH);
+    SetFlag<HardEvent::MTE2_V>(evM2V);
+    WaitFlag<HardEvent::MTE2_V>(evM2V);
     Finalize(token);
+
     GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(evM2V);
     GetTPipePtr()->ReleaseEventID<HardEvent::V_MTE3>(evV3);
     GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_MTE3>(ev23);
@@ -531,6 +498,7 @@ __aicore__ inline void SparseFlashMlaDecodeCsaFast<SMLADT>::Process()
         for (uint32_t t = aiCoreIdx; t < totalQ; t += step) {
             RunCube(t);
         }
+        GetTPipePtr()->ReleaseEventID<HardEvent::FIX_M>(evFixM);
     }
 }
 
