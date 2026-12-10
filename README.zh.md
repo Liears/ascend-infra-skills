@@ -25,9 +25,8 @@ keywords:
 
 [English](README.md) | 中文
 
-给编码 agent 补上在**昇腾 NPU** 上做 AI-Infra 工作所需的操作记忆。方法学移植自
-[BBuf/AI-Infra-Auto-Driven-SKILLS](https://github.com/BBuf/AI-Infra-Auto-Driven-SKILLS)
-（NVIDIA/CUDA 生态），适配到昇腾栈（CANN / torch_npu / vLLM-Ascend / MindIE）。
+给编码 agent 补上在**昇腾 NPU** 上做 AI-Infra 工作所需的操作记忆
+（CANN / torch_npu / vLLM-Ascend / MindIE）。
 
 ## 为什么是独立项目
 
@@ -96,8 +95,6 @@ benchmark 需要，读它们不需要。
   本项目**不重复**这些——凡 CANNBot 已有的执行能力，技能直接指向它而不
   重写。本项目提供的是它上面那一层：跨框架 benchmark 纪律、上游 PR 考古、
   Day-0 程序设计、开源移植检索。
-- **BBuf/AI-Infra-Auto-Driven-SKILLS** 是方法学源头；证据规则和技能形态
-  移植自它。
 
 ## 已验证的端到端案例
 
@@ -116,6 +113,26 @@ GPU 思路的分析器会看反）→ 极致性能战役 → 上游反哺 → �
 
 这个案例同时抓出了两个技能自身的 bug（合成数据抓不到的那种），已修复并
 加了回归测试。
+
+## 参考仓库
+
+本项目参考的仓库及各自贡献：
+
+| 仓库 | 角色 |
+|---|---|
+| [BBuf/AI-Infra-Auto-Driven-SKILLS](https://github.com/BBuf/AI-Infra-Auto-Driven-SKILLS) | 方法学源头（NVIDIA/CUDA）：证据规则与技能形态，移植到昇腾栈 |
+| [anthropics/skills](https://github.com/anthropics/skills) | SKILL.md 格式规范 |
+| [obra/superpowers](https://github.com/obra/superpowers) | 技能即工作流的理念 |
+| [CANNBot](https://gitcode.com/cann/cannbot) | 官方 CANN 执行层（算子开发、profiling、量化、图模式）——指向它，不重复实现 |
+| [cann-bench](https://gitcode.com/cann/cann-bench) | 评测框架结构参考 |
+| [ascend-ai-coding/awesome-ascend-skills](https://github.com/ascend-ai-coding/awesome-ascend-skills) | 最接近的同类项目；吸收了两个想法（两层配置搜索、分阶段 SLO 搜索） |
+| [Krusty84/triton-ascend-agent-dev-kit](https://github.com/Krusty84/triton-ascend-agent-dev-kit) | 算子层任务粒度范例 |
+| [BBuf/KDA-Pilot](https://github.com/BBuf/KDA-Pilot) | 算子层边界参考 |
+| [vllm-project/vllm-ascend](https://github.com/vllm-project/vllm-ascend) | 上游推理栈；战役成果反哺到这里（[PR #18967](https://github.com/vllm-project/vllm-ascend/pull/18967)） |
+| [deepseek-ai/DeepInfer](https://github.com/deepseek-ai/DeepInfer) | DeepSeek 官方昇腾 950 推理栈；边界地图见 [P13](examples/deepseek-v4.1-flash-910b/06-onboard/evidence/perf-campaign/P13-DEEPINFER-950-STACK-MAP.md) |
+| [deepseek-ai/FlashMLA](https://github.com/deepseek-ai/FlashMLA) | P12 融合解码内核的 AscendC 稀疏 MLA 设计参考 |
+
+完整生态地图：[`references/ascend-ecosystem.md`](references/ascend-ecosystem.md)。
 
 ## 许可证
 

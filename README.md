@@ -26,9 +26,7 @@ keywords:
 English | [中文](README.zh.md)
 
 Skills that give a coding agent the operational memory for AI-infrastructure
-work on **Ascend NPUs**, adapted from the methodology of
-[BBuf/AI-Infra-Auto-Driven-SKILLS](https://github.com/BBuf/AI-Infra-Auto-Driven-SKILLS)
-(NVIDIA/CUDA) to the Ascend stack (CANN / torch_npu / vLLM-Ascend / MindIE).
+work on **Ascend NPUs** (CANN / torch_npu / vLLM-Ascend / MindIE).
 
 ## Why a separate project
 
@@ -103,8 +101,6 @@ version:
   reimplementing it. This project supplies the layer above: cross-framework
   benchmark discipline, upstream-PR archaeology, Day-0 program design, and
   open-source-port discovery.
-- **BBuf/AI-Infra-Auto-Driven-SKILLS** is the methodological ancestor; the
-  evidence rules and skill shapes are ported from it.
 
 ## Verified end-to-end case study
 
@@ -125,6 +121,26 @@ absorbed 11 of 12 private patches; the remaining 1.81× is condensed into
 (CI green, awaiting maintainer label). The 1017 weights shipped as
 [`DEPLOY-1017.md`](examples/deepseek-v4.1-flash-910b/06-onboard/DEPLOY-1017.md):
 GSM8K-100 **100/100**, AISBench (8K/256/3/conc1) E2E 78.25 tok/s.
+
+## References
+
+Repos this project draws on, and what each contributed:
+
+| Repo | Role |
+|---|---|
+| [BBuf/AI-Infra-Auto-Driven-SKILLS](https://github.com/BBuf/AI-Infra-Auto-Driven-SKILLS) | Methodology source (NVIDIA/CUDA): evidence rules and skill shapes, ported to the Ascend stack |
+| [anthropics/skills](https://github.com/anthropics/skills) | SKILL.md format conventions |
+| [obra/superpowers](https://github.com/obra/superpowers) | Skills-as-workflow philosophy |
+| [CANNBot](https://gitcode.com/cann/cannbot) | Official CANN execution layer (operator dev, profiling, quantization, graph mode) — pointed to, not duplicated |
+| [cann-bench](https://gitcode.com/cann/cann-bench) | Eval-harness structure reference |
+| [ascend-ai-coding/awesome-ascend-skills](https://github.com/ascend-ai-coding/awesome-ascend-skills) | Closest peer; two ideas absorbed (two-layer config search, phase-scaled SLO search) |
+| [Krusty84/triton-ascend-agent-dev-kit](https://github.com/Krusty84/triton-ascend-agent-dev-kit) | Operator-layer task-granularity exemplar |
+| [BBuf/KDA-Pilot](https://github.com/BBuf/KDA-Pilot) | Operator-layer boundary reference |
+| [vllm-project/vllm-ascend](https://github.com/vllm-project/vllm-ascend) | Upstream serving stack; campaign contributions land here ([PR #18967](https://github.com/vllm-project/vllm-ascend/pull/18967)) |
+| [deepseek-ai/DeepInfer](https://github.com/deepseek-ai/DeepInfer) | DeepSeek's official Ascend-950 inference stack; boundary map in [P13](examples/deepseek-v4.1-flash-910b/06-onboard/evidence/perf-campaign/P13-DEEPINFER-950-STACK-MAP.md) |
+| [deepseek-ai/FlashMLA](https://github.com/deepseek-ai/FlashMLA) | AscendC sparse-MLA kernel design reference for the P12 fused-decode work |
+
+Full ecosystem map: [`references/ascend-ecosystem.md`](references/ascend-ecosystem.md).
 
 ## License
 
