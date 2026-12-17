@@ -33,7 +33,7 @@ from typing import Optional
 
 # Fields that must match for two rows to be comparable at all.
 MATCH_KEYS = ("model", "chip", "devices", "toolchain", "in_len", "out_len",
-              "concurrency", "prefix_cache", "graph_mode", "hccl")
+              "concurrency", "prefix_cache", "graph_mode", "hccl", "tok_s_basis")
 
 # Fields that may legitimately differ (that is the point of the comparison).
 VARY_KEYS = ("framework", "kv_cache_memory_bytes", "quant", "spec_decode")
@@ -107,7 +107,9 @@ def validate(rows: list[Row]) -> tuple[list[str], set[int]]:
             flag(r, f"{tag}: devices({r.devices}) < cards({r.cards}) — check the unit")
         if r.cards is None and r.devices is not None:
             flag(r, f"{tag}: devices given but cards blank — on A3 this is ambiguous")
-        if r.tok_s and r.tok_s_basis not in ("A*1000/ms", "gen_tokens/wall"):
+        if r.sla_ok is not None and not isinstance(r.sla_ok, bool):
+            flag(r, f"{tag}: sla_ok 必须是布尔值或 null")
+        if r.tok_s_basis and r.tok_s_basis not in ("A*1000/ms", "gen_tokens/wall"):
             flag(r, f"{tag}: tok_s_basis='{r.tok_s_basis}' — must say which convention; "
                     f"on a spec-decode model the two differ and are routinely confused")
         if r.spec_decode and not r.accept_len:
@@ -171,10 +173,13 @@ def render(rows: list[Row], problems: list[str], bad_idx: set[int] | None = None
                 f"{_sla(r.sla_ok)} |"
             )
         L.append("")
-        if ok:
-            best = max(ok, key=lambda r: (r.tok_s or 0))
+        eligible = [r for r in ok if r.sla_ok is True]
+        if eligible:
+            best = max(eligible, key=lambda r: (r.tok_s or 0))
             L.append(f"Highest tok/s among trusted rows: **{best.framework}** at "
                      f"{_f(best.tok_s)} ({best.tok_s_basis or 'basis unstated'}).")
+        elif ok:
+            L.append("无可信记录明确满足 SLA（sla_ok=true），本组不排名。")
         else:
             L.append("No trusted row in this group — fix the flagged rows first.")
         if any(m.sla_ok is False for m in members):
@@ -194,11 +199,11 @@ def _f(v) -> str:
 
 
 def _sla(v) -> str:
-    return {True: "met", False: "**missed**", None: "?"}[v]
+    return "met" if v is True else "**missed**" if v is False else "?"
 
 
 def _rowline(r: Row) -> str:
-    return (f"{r.framework} on {r.chip}: tok/s={_f(r.tok_s)} "
+    return (f"{r.framework} on {r.chip}: SLA={_sla(r.sla_ok)}, tok/s={_f(r.tok_s)} "
             f"({r.tok_s_basis or 'basis unstated'}), TTFT={_f(r.ttft_ms)} ms")
 
 
