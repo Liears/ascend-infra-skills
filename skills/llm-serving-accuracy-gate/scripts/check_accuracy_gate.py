@@ -60,26 +60,37 @@ def load_result(path: str) -> dict:
     return d
 
 
-def single_counts(d: dict) -> tuple[Optional[int], Optional[int]]:
-    if d.get("correct") is not None and d.get("total") is not None:
-        return int(d["correct"]), int(d["total"])
-    return None, None
+def checked_counts(record: dict, label: str) -> tuple[int, int]:
+    if not isinstance(record, dict):
+        raise ValueError(f"{label} 必须是包含 correct 和 total 的对象")
+    counts = []
+    for key in ("correct", "total"):
+        value = record.get(key)
+        if isinstance(value, str) and value.strip().isdecimal():
+            value = int(value)
+        if type(value) is not int:
+            raise ValueError(f"{label}.{key} 必须是整数")
+        counts.append(value)
+    c, t = counts
+    if t <= 0 or not 0 <= c <= t:
+        raise ValueError(f"{label} 计数无效，要求 total > 0 且 0 <= correct <= total，收到 {c}/{t}")
+    return c, t
 
 
-def runs_counts(d: dict) -> list[tuple[int, int]]:
-    out = []
-    for r in d.get("runs", []) or []:
-        if r.get("correct") is None or r.get("total") is None:
-            continue
-        out.append((int(r["correct"]), int(r["total"])))
-    return out
+def result_counts(d: dict) -> list[tuple[int, int]]:
+    if "runs" not in d:
+        return [checked_counts(d, "result")]
+    runs = d["runs"]
+    if not isinstance(runs, list) or not runs:
+        raise ValueError("runs 必须是非空数组")
+    return [checked_counts(run, f"runs[{i}]") for i, run in enumerate(runs)]
 
 
 def parse_baseline(s: str) -> tuple[int, int]:
     try:
-        num, den = s.replace(" ", "").split("/")
-        return int(num), int(den)
-    except Exception:
+        num, den = s.split("/")
+        return checked_counts(dict(correct=num, total=den), "baseline")
+    except ValueError:
         # argparse-style error exit (2), so CI can distinguish usage errors
         # from gate failures (1).
         print(f"--baseline must look like 198/200, got: {s!r}", file=sys.stderr)
@@ -93,28 +104,26 @@ def missing_protocol(d: dict) -> list[str]:
 def gate_l1b(d: dict, base_c: int, base_t: int) -> Verdict:
     v = Verdict(gate="L1b GSM8K-200 chat")
     missing = missing_protocol(d)
-    c, t = single_counts(d)
-    if c is None and runs_counts(d):
-        # multi-run L1b: judge the worst run (the gate is a floor)
-        runs = runs_counts(d)
-        c = min(r[0] for r in runs)
-        t = runs[0][1]
+    try:
+        runs = result_counts(d)
+        checked_counts(dict(correct=base_c, total=base_t), "baseline")
+    except ValueError as exc:
+        v.reasons.append(str(exc))
+        return v
+    for i, (_, total) in enumerate(runs):
+        if total != base_t:
+            label = f"runs[{i}]" if "runs" in d else "result"
+            v.reasons.append(f"{label} total {total} != baseline total {base_t}")
+            return v
+    c, t = min(runs)
+    if "runs" in d:
         v.k = len(runs)
         v.reasons.append(f"multi-run input: judged on the worst of {len(runs)} runs")
-    if c is None:
-        v.verdict = "UNRECORDED"
-        v.reasons.append("no correct/total in result")
-        return v
     if missing:
         v.verdict = "UNRECORDED"
         v.reasons.append("protocol not recorded: " + ", ".join(missing))
         v.reasons.append("a number that cannot be compared is not a result")
         return v
-    if t != base_t:
-        v.verdict = "UNRECORDED"
-        v.reasons.append(f"total {t} != baseline total {base_t}; denominators must match")
-        return v
-
     v.correct, v.total = c, t
     v.drop_vs_baseline = base_c - c
     # Rule from the port repo's acceptance: drop >2 = unusable; ±1 is noise.
@@ -133,14 +142,10 @@ def gate_l1b(d: dict, base_c: int, base_t: int) -> Verdict:
 
 def gate_l2(d: dict, official_note: str) -> Verdict:
     v = Verdict(gate="L2 AIME")
-    runs = runs_counts(d)
-    if not runs:
-        c, t = single_counts(d)
-        if c is not None and t is not None:
-            runs = [(c, t)]
-    if not runs:
-        v.verdict = "UNRECORDED"
-        v.reasons.append("no runs with correct/total in result")
+    try:
+        runs = result_counts(d)
+    except ValueError as exc:
+        v.reasons.append(str(exc))
         return v
     if len(set(r[1] for r in runs)) != 1:
         v.verdict = "UNRECORDED"
@@ -214,7 +219,7 @@ def render(v: Verdict, d: dict) -> str:
     L.append("```")
     if v.verdict == "UNRECORDED":
         L.append("")
-        L.append("The gate refuses to judge: record the protocol fields and re-run.")
+        L.append("The gate refuses to judge: 请根据上方原因核对计数及评测协议。")
     return "\n".join(L)
 
 
