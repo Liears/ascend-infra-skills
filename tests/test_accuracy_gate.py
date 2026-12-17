@@ -63,6 +63,37 @@ class TestL1b(unittest.TestCase):
         self.assertEqual(r.correct, 195)
 
 
+class TestCountIntegrity(unittest.TestCase):
+    def test_mixed_totals_in_either_order(self):
+        runs = [dict(correct=198, total=200), dict(correct=197, total=400)]
+        for order in (runs, runs[::-1]):
+            result = cag.gate_l1b(dict(FULL_PROTOCOL, runs=order), 198, 200)
+            self.assertEqual(result.verdict, "UNRECORDED")
+            self.assertIsNone(result.drop_vs_baseline)
+
+    def test_invalid_counts_cannot_pass_either_gate(self):
+        for c, t in [(31, 30), (0, 0), (-1, 30), (29.5, 30), (True, 30), ("x", 30)]:
+            with self.subTest(correct=c, total=t):
+                record = dict(correct=c, total=t)
+                self.assertEqual(cag.gate_l1b(dict(FULL_PROTOCOL, **record), 30, 30).verdict,
+                                 "UNRECORDED")
+                result = cag.gate_l2(dict(FULL_PROTOCOL, runs=[record] * 4), "")
+                self.assertEqual(result.verdict, "UNRECORDED")
+                self.assertIsNone(result.mean_pct)
+
+    def test_partial_run_is_not_silently_dropped(self):
+        runs = [dict(correct=28, total=30)] * 4 + [dict(total=30)]
+        result = cag.gate_l2(dict(FULL_PROTOCOL, runs=runs), "")
+        self.assertEqual(result.verdict, "UNRECORDED")
+        self.assertIn("runs[4]", result.reasons[0])
+
+    def test_invalid_baseline_is_usage_error(self):
+        for baseline in ("201/200", "0/0", "-1/200"):
+            with self.assertRaises(SystemExit) as raised:
+                cag.parse_baseline(baseline)
+            self.assertEqual(raised.exception.code, 2)
+
+
 class TestL2(unittest.TestCase):
     def _runs(self, pcts, total=30):
         return {**FULL_PROTOCOL,
