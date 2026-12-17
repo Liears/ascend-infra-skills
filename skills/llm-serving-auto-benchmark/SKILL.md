@@ -69,7 +69,8 @@ The script:
 - validates every required field,
 - rejects ambiguous device/card and missing tok/s-basis rows,
 - groups rows by match key, and
-- ranks **only trusted rows** within a group.
+- 仅对组内通过校验且 `sla_ok=true` 的记录排名。未达标或缺少 SLA 结论的记录仅展示。
+  比较前仍需人工确认各行的 SLA 阈值相同。
 
 Exit code is 1 when any row is untrusted — usable in CI to block a report built
 on an incomplete row.
@@ -79,7 +80,7 @@ on an incomplete row.
 Two rows are comparable only if these are identical:
 
 `model`, `chip`, `devices`, `toolchain`, `in_len`, `out_len`, `concurrency`,
-`prefix_cache`, `graph_mode`, `hccl`
+`prefix_cache`, `graph_mode`, `hccl`, `tok_s_basis`
 
 These may differ — that is the comparison:
 

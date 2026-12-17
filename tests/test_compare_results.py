@@ -77,9 +77,35 @@ class TestGrouping(unittest.TestCase):
 
 
 class TestRenderExcludesUntrusted(unittest.TestCase):
+    def test_mixed_bases_have_no_shared_winner(self):
+        rows = [row(sla_ok=True), row(tok_s_basis="A*1000/ms", sla_ok=True)]
+        self.assertEqual(len(cr.group(rows)), 2)
+        self.assertNotIn("Highest", cr.render(rows, *cr.validate(rows)))
+
+    def test_only_explicit_sla_pass_can_win(self):
+        rows = [row(framework="miss", tok_s=999, sla_ok=False),
+                row(framework="unknown", tok_s=888),
+                row(framework="met", tok_s=100, sla_ok=True)]
+        report = cr.render(rows, *cr.validate(rows))
+        self.assertIn("Highest tok/s among trusted rows: **met**", report)
+        self.assertIn("999.00", report)
+        self.assertIn("888.00", report)
+
+    def test_no_eligible_winner(self):
+        rows = [row(sla_ok=False), row()]
+        report = cr.render(rows, *cr.validate(rows))
+        self.assertNotIn("Highest", report)
+        self.assertIn("sla_ok=true", report)
+
+    def test_string_sla_is_flagged_without_crashing(self):
+        rows = [row(sla_ok="false"), row(sla_ok=True)]
+        problems, bad = cr.validate(rows)
+        self.assertIn(id(rows[0]), bad)
+        self.assertIn("flagged", cr.render(rows, problems, bad))
+
     def test_flagged_row_cannot_win(self):
-        good = row(framework="good", tok_s=100.0)
-        bad = row(framework="bad", tok_s=999.0, tok_s_basis="")
+        good = row(framework="good", tok_s=100.0, sla_ok=True)
+        bad = row(framework="bad", tok_s=999.0, spec_decode=1, sla_ok=True)
         problems, untrusted = cr.validate([good, bad])
         out = cr.render([good, bad], problems, untrusted)
         self.assertIn("Highest tok/s among trusted rows: **good**", out)
