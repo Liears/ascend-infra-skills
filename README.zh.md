@@ -25,6 +25,8 @@ keywords:
 
 [English](README.md) | 中文
 
+[技能列表](#技能列表) · [安装](#安装) · [已验证的端到端案例](#已验证的端到端案例)
+
 给编码 agent 补上在**昇腾 NPU** 上做 AI-Infra 工作所需的操作记忆
 （CANN / torch_npu / vLLM-Ascend / MindIE）。
 
