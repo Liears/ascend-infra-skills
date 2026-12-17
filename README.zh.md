@@ -75,6 +75,16 @@ for d in skills/*/; do
 done
 ```
 
+在同一终端检查每个技能的入口文件。若没有输出，表示这些文件均可读。
+
+~~~sh
+for d in skills/*/; do
+  [ -f "$d/SKILL.md" ] || continue
+  entry="$SKILL_DIR/$(basename "$d")/SKILL.md"
+  [ -r "$entry" ] || printf "无法读取 %s\n" "$entry"
+done
+~~~
+
 技能只需要 Python 3.9+ 标准库。**分析**不需要 NPU——采集 trace 和跑
 benchmark 需要，读它们不需要。
 
